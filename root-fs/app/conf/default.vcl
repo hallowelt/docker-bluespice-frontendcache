@@ -2,156 +2,138 @@ vcl 4.1;
 
 import std;
 
-# Inspired by https://raw.githubusercontent.com/CanastaWiki/Canasta-DockerCompose/refs/heads/main/config/default.vcl
+# BlueSpice "Frontend-Cache"
+#
+# Caches only responses that are identical for every user:
+#   - ResourceLoader responses (`load.php`), honouring the Cache-Control headers that ResourceLoader
+#     sends (versioned URLs: 30 days, startup module and stylesheet links: 5 minutes, errors and
+#     version mismatches: 60 seconds). The TTLs are NOT overridden, otherwise changes to code,
+#     MediaWiki:Common.css/js, Gadgets, FlexiSkin, i18n messages, ... would not reach the clients.
+#     "Grace" lets Varnish answer with the expired copy while it refreshes it in the background, so
+#     the 5 minute TTL does not cause slow requests.
+#   - Static files of skins, extensions and core (`/skins/`, `/extensions/`, `/resources/`).
+#
+# Everything else (page views, `api.php`, `rest.php`, uploaded files, ...) is passed to the backend
+# unchanged. Page HTML depends on the user, the session and permissions, and MediaWiki does not send
+# purges to this cache ($wgUseCdn is off), so caching it would serve outdated or private content.
 
 backend default {
-    .host = "###BACKEND_HOST###";
-    .port = "###BACKEND_PORT###";
-    .first_byte_timeout = 120s;
-    .connect_timeout = 30s;
-    .between_bytes_timeout = 120s;
+	.host = "###BACKEND_HOST###";
+	.port = "###BACKEND_PORT###";
+	.first_byte_timeout = 120s;
+	.connect_timeout = 30s;
+	.between_bytes_timeout = 120s;
 }
 
 acl purge {
-    "###BACKEND_HOST###";
+	"localhost";
+	"127.0.0.1";
+	"###BACKEND_HOST###";
 }
 
 sub vcl_recv {
-    # Bypass cache if the request contains a "BYPASSCACHE" cookie
-    if (req.http.Cookie ~ "BYPASSCACHE") {
-        return (pass);
-    }
+	# Varnish adds the client address to X-Forwarded-For itself, do not add it twice.
 
-	# Bypass cache for MediaWiki API token requests
-	if (req.url ~ "api\.php\?.*(meta=tokens|type=csrf|type=login)") {
-    	return (pass);
+	if (req.method == "PURGE") {
+		if (!client.ip ~ purge) {
+			return (synth(405, "Not allowed."));
+		}
+		return (purge);
 	}
 
-    # Serve objects up to 2 minutes past their expiry if the backend
-    # is slow to respond.
-    # set req.grace = 120s;
-
-    set req.http.X-Forwarded-For = req.http.X-Forwarded-For + ", " + client.ip;
-
-    set req.backend_hint= default;
-
-    # This uses the ACL action called "purge". Basically if a request to
-    # PURGE the cache comes from anywhere other than localhost, ignore it.
-    if (req.method == "PURGE") {
-        if (!client.ip ~ purge) {
-            return (synth(405, "Not allowed."));
-        } else {
-            return (purge);
-        }
-    }
-
-   # Always cache requests matching these paths
-   if (
-       req.url ~ "/(skins|extensions)/.+\.(css|js|gif|jpg|jpeg|png|svg|woff|woff2|ttf|ico)$" ||
-       req.url ~ "/resources/(assets|lib|src)" ||
-       req.url ~ "load.php"
-   ) {
-       return (hash);
-   }
-
-	# Force bypass of cache for requests containing 'PluggableAuthLogin' in the URL
-	if (req.url ~ "PluggableAuthLogin") {
-    return (pass);  # Prevent caching and forward the request directly
+	if (req.method != "GET" && req.method != "HEAD") {
+		return (pass);
 	}
 
-    # Bypass cache for requests to the token generation endpoint (for e.g wire and chat)
-    if (req.url ~ "rest.php/mws/v1/user-token/generate") {
-        return (pass);  
-    }
+	# Explicit opt-out, e.g. for debugging
+	if (req.http.Cookie ~ "BYPASSCACHE") {
+		return (pass);
+	}
 
-    # Pass requests from logged-in users directly.
-    # Only detect cookies with "UserID" suffix in its name.
-    # Cookie names containing "session" or "UserName" will also appear for _logged-out_ users,
-    # or users that have not completed the login process,so they are not suitable for this check.
-    if (req.http.Authorization || req.http.Cookie ~ "UserID=") {
-        return (pass);
-    } /* Not cacheable by default */
+	if (req.http.Authorization) {
+		return (pass);
+	}
 
-    # Pass anything other than GET and HEAD directly.
-    if (req.method != "GET" && req.method != "HEAD") {
-        return (pass);
-    } /* We only deal with GET and HEAD by default */
+	# Static files of skins, extensions and core. Uploaded files (`/images/`, `img_auth.php`,
+	# WebserverFileStreaming) are NOT matched, as they are subject to permissions.
+	if (req.url ~ "^[^?]*/(skins|extensions|resources)/[^?]*\.(css|js|map|gif|jpe?g|png|svg|webp|ico|woff2?|ttf|eot|otf)(\?.*)?$") {
+		unset req.http.Cookie;
+		set req.http.X-Frontendcache-Class = "static";
+		call normalize;
+		return (hash);
+	}
 
-    # Force lookup if the request is a no-cache request from the client.
-    if (req.http.Cache-Control ~ "no-cache") {
-        ban(req.url);
-    }
+	# ResourceLoader. Its responses do not depend on the session, except for the private
+	# `user=` modules (the user's own JS/CSS) and debug mode, which must not be shared.
+	if (req.url ~ "^[^?]*/load\.php(\?|$)") {
+		if (req.url ~ "[?&](user|debug)=") {
+			return (pass);
+		}
+		unset req.http.Cookie;
+		set req.http.X-Frontendcache-Class = "resourceloader";
+		call normalize;
+		return (hash);
+	}
 
-    # Normalize query string to improve cache hit rate
-    set req.url = std.querysort(req.url);
-
-    # normalize Accept-Encoding to reduce vary
-    if (req.http.Accept-Encoding) {
-        if (req.http.User-Agent ~ "MSIE 6") {
-        unset req.http.Accept-Encoding;
-        } elsif (req.http.Accept-Encoding ~ "gzip") {
-        set req.http.Accept-Encoding = "gzip";
-        } elsif (req.http.Accept-Encoding ~ "deflate") {
-        set req.http.Accept-Encoding = "deflate";
-        } else {
-        unset req.http.Accept-Encoding;
-        }
-    }
-
-    return (hash);
+	# Page views, API, REST, uploads, ...
+	return (pass);
 }
 
-sub vcl_pipe {
-    # Note that only the first request to the backend will have
-    # X-Forwarded-For set.  If you use X-Forwarded-For and want to
-    # have it set for all requests, make sure to have:
-    # set req.http.connection = "close";
+sub normalize {
+	# Same set of parameters in a different order -> same object
+	set req.url = std.querysort(req.url);
 
-    # This is otherwise not necessary if you do not do any request rewriting.
-
-    set req.http.connection = "close";
+	# Reduce the number of variants
+	if (req.http.Accept-Encoding) {
+		if (req.http.Accept-Encoding ~ "gzip") {
+			set req.http.Accept-Encoding = "gzip";
+		} else {
+			unset req.http.Accept-Encoding;
+		}
+	}
 }
 
-# Called if the cache has a copy of the page.
-sub vcl_hit {
-    if (!obj.ttl > 0s) {
-        return (pass);
-    }
-}
-
-# Called after a document has been successfully retrieved from the backend.
 sub vcl_backend_response {
-    # Don't cache 50x responses
-    if (beresp.status == 500 || beresp.status == 502 || beresp.status == 503 || beresp.status == 504) {
-        set beresp.uncacheable = true;
-        return (deliver);
-    }
+	# Never cache errors of the backend. "Hit-for-miss" for a short time, so that requests are not
+	# queued behind each other.
+	if (beresp.status >= 500) {
+		set beresp.uncacheable = true;
+		set beresp.ttl = 10s;
+		return (deliver);
+	}
 
-    if (beresp.ttl < 48h) {
-        set beresp.ttl = 48h;
-    }
+	if (beresp.http.Set-Cookie
+		|| beresp.http.Cache-Control ~ "(private|no-store|no-cache)"
+		|| beresp.http.Vary == "*"
+	) {
+		set beresp.uncacheable = true;
+		set beresp.ttl = 120s;
+		return (deliver);
+	}
 
-    if (!beresp.ttl > 0s) {
-        set beresp.uncacheable = true;
-        return (deliver);
-    }
+	if (bereq.http.X-Frontendcache-Class == "static") {
+		# nginx sends 7 days for most static files, but some (e.g. `.ico`) have no expiry at all
+		if (beresp.ttl <= 0s) {
+			set beresp.ttl = 1h;
+		}
+		set beresp.grace = 1h;
+	} elseif (bereq.http.X-Frontendcache-Class == "resourceloader") {
+		# The TTL comes from ResourceLoader (s-maxage) and is not changed.
+		# Answer with the expired object while it is refreshed in the background. In normal
+		# operation, this delays changes by the duration of one backend request, not by the grace
+		# period. It also keeps the wiki usable while the backend is temporarily down.
+		set beresp.grace = 6h;
+		# Keep the object to be able to revalidate it with its ETag (`If-None-Match` -> 304)
+		set beresp.keep = 1d;
+	}
 
-    if (beresp.http.Set-Cookie) {
-        set beresp.uncacheable = true;
-        return (deliver);
-    }
-
-    if (beresp.http.Authorization && !beresp.http.Cache-Control ~ "public") {
-        set beresp.uncacheable = true;
-        return (deliver);
-    }
-
-    return (deliver);
+	return (deliver);
 }
 
 sub vcl_deliver {
-	# Add a header to indicate a cache hit
-	if (obj.hits > 0) {
+	if (obj.uncacheable) {
+		set resp.http.X-Cache = "PASS";
+	} elseif (obj.hits > 0) {
 		set resp.http.X-Cache = "HIT";
 	} else {
 		set resp.http.X-Cache = "MISS";
@@ -159,4 +141,8 @@ sub vcl_deliver {
 	unset resp.http.Via;
 	unset resp.http.X-Powered-By;
 	unset resp.http.X-Varnish;
+}
+
+sub vcl_synth {
+	set resp.http.X-Cache = "SYNTH";
 }
